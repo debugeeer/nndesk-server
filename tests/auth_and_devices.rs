@@ -659,3 +659,11 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
 /// 注销 `DELETE` 吊销闭环与 SQLite `v1 -> v2` 旧库无损迁移回归测试（控制单文件行数 <= 500）。
 #[path = "support/mobile_and_migration.rs"]
 mod mobile_and_migration;
+
+/// 设备契约测试的公共请求与断言仅在本集成测试 crate 内复用。
+#[path = "support/device_contract_common.rs"]
+mod device_contract_common;
+
+/// WoL、JSON 错误契约与 Host 墓碑的独立回归模块，避免继续膨胀迁移测试文件。
+#[path = "support/device_contract.rs"]
+mod device_contract;

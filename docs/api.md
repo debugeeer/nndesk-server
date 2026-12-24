@@ -85,8 +85,11 @@
 | `403` | `registration_closed` | `closed` 模式禁止新账号注册；已有账号仍可通过 `POST /api/v1/auth/login` 正常登录 |
 | `404` | `not_found` | 设备不存在或**不属于当前登录账号**（跨账号统一 404 防存在性泄露） |
 | `409` | `conflict` | 用户名已被占用（不区分大小写） |
+| `409` | `device_unbound` | `(user_id, endpoint_id)` 存在有效 Host 解绑墓碑；心跳或未显式 `rebind: true` 的注册均被拒绝，角色切换不能绕过 |
 | `429` | `too_many_requests` | 触发登录/邀请码防爆破退避锁定或单 IP 注册速率限制（附 `Retry-After` 头与 `retry_after_secs`） |
 | `500` | `storage_error` / `internal_error` | 服务端内部故障 |
+
+设备 `register` 与 `PATCH` 的 JSON 语法错误、字段类型错误、缺失 JSON `Content-Type` 及请求体读取失败，也统一返回 HTTP `400` 和结构化 `error.code == "invalid_input"`，不会泄漏框架默认的 422/415 文本响应。`wol_port` 必须是 `1..=65535` 的整数。
 
 ## 4. 接口明细
 
@@ -99,7 +102,7 @@
 ```json
 {
   "status": "ok",
-  "version": "0.1.5",
+  "version": "0.1.9",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
   "relay_quic_port": 7842,
@@ -283,6 +286,7 @@
   "favorite": true,
   "wol_mac": "AA:BB:CC:DD:EE:FF",
   "wol_broadcast": "192.168.1.255",
+  "wol_port": 9,
   "relay_url": "https://relay.example.com",
   "direct_addrs": ["192.168.1.10:12345"]
 }
@@ -296,6 +300,7 @@
   "name": "Pixel 8 Pro",
   "os": "android",
   "role": "controller",
+  "host_endpoint_id": "7rutqynuzu65fcdgoerbt4uoh3p62wuto2mp56x3uvhitqzssxga",
   "relay_url": "https://relay.example.com",
   "direct_addrs": []
 }
@@ -305,7 +310,11 @@
 - `role`：可选，全小写枚举 `"host"` | `"controller"`。
   - 省略 `role` 时：桌面系统（`windows` / `macos` / `linux`）默认推导为 `"host"`；移动系统（`android` / `ios`）默认推导为 `"controller"`。
   - **防污染校验**：当 `os` 为 `"android"` 或 `"ios"` 时，若显式传入 `role = "host"`，服务端直接拒绝并返回 `400 invalid_input`；桌面系统可按需显式传 `"controller"`（纯控制端模式）。
-- `favorite`、`wol_mac`、`wol_broadcast`、`relay_url`：可选；`wol_mac` 自动规范化为大写冒号格式。
+- `favorite`、`relay_url`：可选。
+- `wol_mac`、`wol_broadcast`、`wol_port`：可选的 WoL 权威字段；`wol_mac` 自动规范化为大写冒号格式，`wol_broadcast` 去除首尾空白，`wol_port` 必须是 `1..=65535` 的整数。
+- **WoL 统一规范化**：首次 `register`、`PATCH` 与启动迁移都按最终 `wol_mac` 处理三字段：无 MAC 时 `wol_mac` / `wol_broadcast` / `wol_port` 全为 `null`，仅设置广播或端口不会形成孤儿配置；有 MAC 时广播可选，最终端口缺失补默认 `9`，显式合法端口保留。PATCH 省略字段会先继承当前值，因此仅省略 `wol_port` 不会重置已有端口。重复 `register` 的冲突更新不覆盖已有用户 WoL 配置。
+- `host_endpoint_id`：可选，仅 `controller` 可关联所控 `host` 的权威 `endpoint_id`，且不可等于当前设备自身；`host` 传入该字段返回 `400 invalid_input`。
+- `rebind`：可选布尔，默认 `false`。存在 Host 解绑墓碑时，未携带或传 `false` 一律返回 `409 device_unbound`，切换 `role` 不能绕过；仅显式 `true` 会在同一事务内删除墓碑并重新注册。
 - `direct_addrs`：可选（默认 `[]`），每项须为合法 `SocketAddr`（`ip:port`），最多 32 条；服务端自动清洗剔除 `198.18.0.0/15`（Clash/Mihomo Fake-IP）、`fdfe:dcba:9876::/48`（TUN IPv6）以及未指定/多播地址。
 
 **响应（`200 OK`）**：单条 `DeviceView`（含 `role` 与 `online: true`，字段见 4.8）。
@@ -314,7 +323,7 @@
 
 ### 4.7 `POST /api/v1/devices/heartbeat`（需要 Bearer 鉴权）
 
-续期当前账号名下指定设备的在线心跳，并按需刷新 `relay_url` 与 `direct_addrs`。设备未注册或属于其他账号时返回 `404`。
+续期当前账号名下指定设备的在线心跳，并按需刷新 `relay_url` 与 `direct_addrs`。设备未注册或属于其他账号时返回 `404`；只要当前 `(user_id, endpoint_id)` 存在有效 Host 解绑墓碑，无论当前或历史角色均返回 `409 device_unbound`，必须先通过 `register` 显式携带 `rebind: true` 重新绑定。
 
 **请求体**：
 
@@ -353,6 +362,8 @@
       "favorite": true,
       "wol_mac": "AA:BB:CC:DD:EE:FF",
       "wol_broadcast": "192.168.1.255",
+      "wol_port": 9,
+      "host_endpoint_id": null,
       "relay_url": "https://relay.example.com",
       "direct_addrs": ["192.168.1.10:12345"],
       "last_seen_at": "2026-12-02T11:30:00+00:00",
@@ -366,6 +377,8 @@
 ```
 
 - `devices[*].role`：`"host"` | `"controller"`。
+- `devices[*].wol_mac` / `wol_broadcast` / `wol_port`：统一规范化后的 WoL 三字段；无 MAC 时三者全为 `null`，有 MAC 时端口为默认 `9` 或显式合法值。
+- `devices[*].host_endpoint_id`：`controller` 关联的 `host` 权威 `endpoint_id`；`host` 或未关联的 `controller` 为 `null`。
 - `devices[*].online`：服务端按 `now - last_seen_at <= heartbeat_ttl` 实时计算，客户端可直接展示在线/离线状态。
 - `controller_endpoint_ids`：始终返回当前登录账号下所有已注册 `role == "controller"` 节点的 `endpoint_id` 列表（不受 `online` 心跳超时影响，移动端唤醒即可秒连免 PIN；仅在该节点调用 `DELETE /api/v1/devices/{endpoint_id}` 解绑后立即移除）。旧版 JSON 客户端自动忽略该顶层未知字段，新版桌面受控端可将其与 `devices[*].endpoint_id` 合并注入 `AccessPolicy.trusted_peers`。
 
@@ -375,7 +388,7 @@
 
 局部更新当前账号名下设备的名称、收藏态或 WoL 配置；跨账号设备严格返回 `404`。
 
-**请求体**（所有字段均可选；`wol_mac` / `wol_broadcast` 显式传 `null` 或空串可清除）：
+**请求体**（所有字段均可选；WoL 字段区分“省略 / `null` / 具体值”，`wol_mac` 与 `wol_broadcast` 的 `null` 或空串表示清除）：
 
 ```json
 {
@@ -385,6 +398,8 @@
 }
 ```
 
+PATCH 在同一事务内先读取当前 WoL 三字段，按三态语义合并后再整体规范化并写回：清除 `wol_mac` 时，即使同请求还传入 `wol_port` 或 `wol_broadcast`，最终三者也全为 `null`；无 MAC 设备仅设置端口或广播同样得到全 `null`。有 MAC 时 `wol_port: null` 会补默认 `9`，省略则继承当前端口（当前端口缺失时补 `9`），显式合法端口保留。非法类型及 `0`、`65536`、`-1` 等越界值统一返回 `400 invalid_input`，`1` 和 `65535` 为合法边界。
+
 **响应（`200 OK`）**：更新后的 `DeviceView`。
 
 ---
@@ -392,6 +407,8 @@
 ### 4.10 `DELETE /api/v1/devices/{endpoint_id}`（需要 Bearer 鉴权）
 
 从当前账号解绑并删除指定设备（同时支持 `host` 受控主机与 `controller` 移动端主控节点）；跨账号或不存在设备严格返回 `404`。移动端退出登录或用户在管理端移除丢失手机时调用本接口，被移除的 `endpoint_id` 会立即从 `controller_endpoint_ids` 中消失，阻断其后续同账号免 PIN 接入。
+
+删除 `host` 会在同一事务写入 `unbound_hosts` 墓碑，后续心跳与注册必须遵循上述 `409 device_unbound` / `rebind` 规则。删除纯 `controller` 不新增墓碑，可直接重新注册；但若该端点已存在历史 Host 墓碑，墓碑仍然有效，不能通过 Controller 删除或角色切换清除。
 
 **响应（`200 OK`）**：
 
@@ -424,4 +441,4 @@ curl.exe -s -X POST http://127.0.0.1:21116/api/v1/auth/register `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```
 
-> 本接口文档中全部接口、SQLite `v1 -> v2` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。
+> 本接口文档中全部接口、SQLite `v1 -> v3` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。

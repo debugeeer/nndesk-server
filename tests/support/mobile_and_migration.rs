@@ -249,13 +249,16 @@ async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
     drop(v2_store_second);
     {
         let conn = Connection::open(&v2_db)?;
+        // 主动反转无排序查询结果，确保测试本身不能依赖 SQLite 碰巧返回的行序。
+        conn.execute_batch("PRAGMA reverse_unordered_selects = 1;")?;
         let max_ver: i64 =
             conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
                 row.get(0)
             })?;
         assert_eq!(max_ver, 3);
         let (name, favorite, wol_mac): (String, i64, Option<String>) = conn.query_row(
-            "SELECT name, favorite, wol_mac FROM devices WHERE user_id = 'u-v2'",
+            "SELECT name, favorite, wol_mac FROM devices
+             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;

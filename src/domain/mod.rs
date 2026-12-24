@@ -32,6 +32,9 @@ pub const MAX_PASSWORD_BYTES: usize = 128;
 /// 单台设备最多保存的直连候选地址条数，防止恶意超大 JSON 膨胀数据库。
 pub const MAX_DIRECT_ADDRS: usize = 32;
 
+/// WoL 持久化三字段的最终状态（MAC、广播地址、UDP 端口）。
+pub type WolState = (Option<String>, Option<String>, Option<u16>);
+
 /// 规范化后的唯一用户名值对象（3–32 字符，小写 ASCII 字母/数字/`_`/`-`/`.`）。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Username(String);
@@ -333,6 +336,24 @@ pub fn normalize_wol_port(port: u16) -> Result<u16, ServerError> {
         ));
     }
     Ok(port)
+}
+
+/// 规范化 WoL 三字段的最终状态，为注册、PATCH 与启动迁移提供统一约束。
+///
+/// 最终无 MAC 时整体清空，避免广播地址或端口成为孤儿配置；有 MAC 时保留广播地址、将缺省端口补为 9，
+/// 并复用 `normalize_wol_port` 校验显式端口，防止各写入入口分别演化出不一致的持久化语义。
+pub fn normalize_wol_state(
+    mac: Option<String>,
+    broadcast: Option<String>,
+    port: Option<u16>,
+) -> Result<WolState, ServerError> {
+    match mac {
+        Some(mac) => {
+            let port = normalize_wol_port(port.unwrap_or(9))?;
+            Ok((Some(mac), broadcast, Some(port)))
+        }
+        None => Ok((None, None, None)),
+    }
 }
 
 /// 校验可选单条中继 URL 格式，允许 `http://` 或 `https://`。

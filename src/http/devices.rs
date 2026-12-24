@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::Uri,
 };
 use chrono::{DateTime, Utc};
@@ -20,6 +20,16 @@ use crate::{
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
     storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
+
+/// 将 Axum 的 JSON 提取拒绝统一转换为领域输入错误。
+///
+/// 设计原因：注册与 PATCH 必须在反序列化阶段也保持结构化 `400 invalid_input`，不能让数据类型、
+/// JSON 语法、Content-Type 或请求体读取失败绕过领域校验并泄漏 Axum 默认的 422/415 文本响应。
+fn extract_json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ServerError> {
+    body.map(|Json(payload)| payload).map_err(|rejection| {
+        ServerError::invalid_input("body", format!("JSON 请求体无效：{rejection}"))
+    })
+}
 
 /// 绑定或更新本机设备的请求载荷（`os` 与 `role` 在领域层统一解析以输出结构化 `400 invalid_input`）。
 #[derive(Debug, Deserialize)]
@@ -177,8 +187,9 @@ fn parse_include_controllers(raw_query: Option<&str>) -> Result<bool, ServerErro
 pub async fn register_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
-    Json(payload): Json<RegisterDeviceRequest>,
+    payload: Result<Json<RegisterDeviceRequest>, JsonRejection>,
 ) -> Result<Json<DeviceView>, ServerError> {
+    let payload = extract_json_body(payload)?;
     let endpoint_id = EndpointIdStr::parse(&payload.endpoint_id)?;
     let name = normalize_device_name(&payload.name)?;
     let os = DeviceOs::parse(&payload.os)?;
@@ -331,8 +342,9 @@ pub async fn patch_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
-    Json(payload): Json<PatchDeviceRequest>,
+    payload: Result<Json<PatchDeviceRequest>, JsonRejection>,
 ) -> Result<Json<DeviceView>, ServerError> {
+    let payload = extract_json_body(payload)?;
     let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
     let name = payload
         .name
