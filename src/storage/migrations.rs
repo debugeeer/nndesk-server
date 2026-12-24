@@ -139,6 +139,18 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         .map_err(map_sqlite_err)?;
     }
 
+    // 幂等修复历史存量数据（不提升版本号，确保已处于 v3 的旧库再次打开时也能纠正）：
+    // 有 MAC 但缺少端口的旧记录补默认端口 9；无 MAC 的孤立广播地址与端口按 WoL 整体约束清理。
+    tx.execute_batch(
+        "UPDATE devices
+         SET wol_port = 9
+         WHERE wol_mac IS NOT NULL AND wol_port IS NULL;
+         UPDATE devices
+         SET wol_broadcast = NULL, wol_port = NULL
+         WHERE wol_mac IS NULL AND (wol_broadcast IS NOT NULL OR wol_port IS NOT NULL);",
+    )
+    .map_err(map_sqlite_err)?;
+
     // 为定期会话回收补充幂等索引（不提升 schema 版本号以保持旧版兼容）。
     tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);")
         .map_err(map_sqlite_err)?;

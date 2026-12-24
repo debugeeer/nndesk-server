@@ -72,6 +72,7 @@ impl SqliteStore {
     /// 绑定或刷新当前账号设备，并在同一事务内执行解绑门禁与设备字段所有权规则。
     ///
     /// `role` 在持久化入口再次校验；Host 解绑记录必须由显式 `rebind` 清除，避免旧客户端心跳静默复活设备。
+    /// `favorite` 与 WoL 字段归用户所有，只在首次插入时初始化，重复注册不得覆盖 `PATCH` 的修改。
     pub async fn upsert_device(
         &self,
         input: RegisterDeviceInput,
@@ -130,10 +131,11 @@ impl SqliteStore {
                 Some(existing) => existing.name.clone(),
                 None => input.name.clone(),
             };
-            let wol_port = match input.wol_port {
-                Some(port) => Some(port),
-                None if existing.is_none() && input.wol_mac.is_some() => Some(9),
-                None => None,
+            // WoL 作为整体值对象初始化：缺少 MAC 时丢弃孤立的广播与端口，存在 MAC 时端口缺省为 9；
+            // 冲突更新分支不再触碰这些用户字段，防止旧客户端重复注册复活已清除配置。
+            let (wol_mac, wol_broadcast, wol_port) = match input.wol_mac {
+                Some(mac) => (Some(mac), input.wol_broadcast, input.wol_port.or(Some(9))),
+                None => (None, None, None),
             };
 
             tx.execute(
@@ -149,10 +151,6 @@ impl SqliteStore {
                     name = excluded.name,
                     os = excluded.os,
                     role = excluded.role,
-                    favorite = COALESCE(?6, devices.favorite),
-                    wol_mac = COALESCE(excluded.wol_mac, devices.wol_mac),
-                    wol_broadcast = COALESCE(excluded.wol_broadcast, devices.wol_broadcast),
-                    wol_port = COALESCE(excluded.wol_port, devices.wol_port),
                     host_endpoint_id = CASE
                         WHEN excluded.role = 'host' THEN NULL
                         ELSE COALESCE(excluded.host_endpoint_id, devices.host_endpoint_id)
@@ -169,8 +167,8 @@ impl SqliteStore {
                     os_str,
                     role_str,
                     fav_int,
-                    input.wol_mac,
-                    input.wol_broadcast,
+                    wol_mac,
+                    wol_broadcast,
                     wol_port.map(i64::from),
                     host_endpoint_id,
                     client_kind,

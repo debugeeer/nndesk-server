@@ -167,6 +167,7 @@ async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
     assert_eq!(devices[0]["os"], "windows");
     assert_eq!(devices[0]["role"], "host");
     assert_eq!(devices[0]["wol_mac"], "AA:BB:CC:DD:EE:01");
+    assert_eq!(devices[0]["wol_port"], 9);
     assert_eq!(devices[0]["direct_addrs"][0], "192.168.10.8:21118");
     assert_eq!(devices[1]["name"], "MacBook Pro");
     assert_eq!(devices[1]["os"], "macos");
@@ -230,6 +231,15 @@ async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
                 'host', 1, 'AA:BB:CC:DD:EE:03', '192.168.30.255',
                 'https://relay-v2.example', '[\"192.168.30.8:21118\"]',
                 '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
+            );
+            INSERT INTO devices (
+                user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
+                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+            ) VALUES (
+                'u-v2', '44444444444444444444444444444444', 'orphan wol', 'windows',
+                'host', 0, NULL, '192.168.30.255',
+                NULL, '[]',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
             );",
         )?;
     }
@@ -252,12 +262,62 @@ async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
         assert_eq!(name, "v2 workstation");
         assert_eq!(favorite, 1);
         assert_eq!(wol_mac.as_deref(), Some("AA:BB:CC:DD:EE:03"));
+        let (wol_port, wol_broadcast): (Option<i64>, Option<String>) = conn.query_row(
+            "SELECT wol_port, wol_broadcast FROM devices
+             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(
+            wol_port,
+            Some(9),
+            "有 MAC 但缺端口的存量设备迁移后必须回填默认端口 9"
+        );
+        assert_eq!(wol_broadcast.as_deref(), Some("192.168.30.255"));
+        let (orphan_mac, orphan_broadcast, orphan_port): (
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = conn.query_row(
+            "SELECT wol_mac, wol_broadcast, wol_port FROM devices
+             WHERE user_id = 'u-v2' AND endpoint_id = '44444444444444444444444444444444'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(orphan_mac, None);
+        assert_eq!(
+            orphan_broadcast, None,
+            "无 MAC 的孤立广播地址必须在迁移时清理"
+        );
+        assert_eq!(orphan_port, None, "无 MAC 的孤立 WoL 端口必须在迁移时清理");
         let has_unbound_hosts: i64 = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
             [],
             |row| row.get(0),
         )?;
         assert_eq!(has_unbound_hosts, 1);
+    }
+
+    // 5) 已在 v3 的旧库再次打开时，也要幂等回填缺失的 WoL 端口，不依赖版本号递增。
+    {
+        let conn = Connection::open(&v2_db)?;
+        conn.execute(
+            "UPDATE devices SET wol_port = NULL
+             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
+            [],
+        )?;
+    }
+    let v2_store_third = SqliteStore::open(&v2_db)?;
+    drop(v2_store_third);
+    {
+        let conn = Connection::open(&v2_db)?;
+        let repaired_port: Option<i64> = conn.query_row(
+            "SELECT wol_port FROM devices
+             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(repaired_port, Some(9));
     }
 
     // 4) 未来版本保护：若数据库版本高于当前服务端最高版本（如 v99），必须拒绝打开防静默损坏。
@@ -589,6 +649,130 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .await?;
     assert_eq!(me_after["device_count"], 1);
     assert_eq!(me_after["controller_count"], 1);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证重复 `register` 不得覆盖用户通过 `PATCH` 维护的收藏与 WoL 设置，避免旧客户端复活已清除配置。
+#[tokio::test]
+async fn register_does_not_overwrite_user_owned_favorite_or_wol()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, RegistrationMode::Open, None, 90).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let reg: Value = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "username": "wol_owner", "password": "StrongPassword!111" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let token = reg["token"].as_str().ok_or("缺少注册令牌")?.to_owned();
+    let ep = "cccccccccccccccccccccccccccccccc";
+    let old_payload = json!({
+        "endpoint_id": ep,
+        "name": "WoL PC",
+        "os": "windows",
+        "favorite": true,
+        "wol_mac": "aa-bb-cc-dd-ee-ff",
+        "wol_broadcast": "192.168.1.255",
+        "wol_port": 7
+    });
+
+    let created: Value = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .json(&old_payload)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(created["favorite"], true);
+    assert_eq!(created["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(created["wol_broadcast"], "192.168.1.255");
+    assert_eq!(created["wol_port"], 7);
+
+    let patched: Value = client
+        .patch(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .json(&json!({ "favorite": false, "wol_mac": null }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(patched["favorite"], false);
+    assert!(patched["wol_mac"].is_null());
+    assert!(patched["wol_broadcast"].is_null());
+    assert!(patched["wol_port"].is_null());
+
+    let re_registered: Value = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .json(&old_payload)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        re_registered["favorite"], false,
+        "重复注册不得覆盖用户取消收藏"
+    );
+    assert!(
+        re_registered["wol_mac"].is_null(),
+        "重复注册不得复活已清除 MAC"
+    );
+    assert!(
+        re_registered["wol_broadcast"].is_null(),
+        "重复注册不得复活已清除广播地址"
+    );
+    assert!(
+        re_registered["wol_port"].is_null(),
+        "重复注册不得复活已清除端口"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证首次注册在缺少 WoL MAC 时按整体约束丢弃孤立的广播地址与端口。
+#[tokio::test]
+async fn register_without_wol_mac_drops_orphan_wol_fields() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, RegistrationMode::Open, None, 90).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let reg: Value = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "username": "orphan_wol", "password": "StrongPassword!111" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let token = reg["token"].as_str().ok_or("缺少注册令牌")?.to_owned();
+
+    let created: Value = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "endpoint_id": "dddddddddddddddddddddddddddddddd",
+            "name": "No MAC PC",
+            "os": "windows",
+            "wol_mac": null,
+            "wol_broadcast": "192.168.1.255",
+            "wol_port": 7
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(created["wol_mac"].is_null());
+    assert!(created["wol_broadcast"].is_null());
+    assert!(created["wol_port"].is_null());
 
     server.shutdown().await?;
     Ok(())
