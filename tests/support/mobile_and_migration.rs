@@ -1,4 +1,4 @@
-//! SQLite `v1 -> v2` 旧库平滑迁移、移动端 `Controller` 默认列表零污染隔离、
+//! SQLite `v1 -> v3` 旧库平滑迁移、移动端 `Controller` 默认列表零污染隔离、
 //! `controller_endpoint_ids` 免密白名单与退出 `DELETE` 吊销闭环集成测试。
 //!
 //! @author kongweiguang
@@ -15,9 +15,9 @@ use tempfile::TempDir;
 use super::{start_test_server, test_http_client};
 
 /// 构造真实的历史 `v1` 版 SQLite 数据库（`devices` 表不含 `role` 列），预置存量账号、会话与桌面设备，
-/// 验证升级至 `v2` 后零数据丢失、存量设备自动归为 `role = "host"`、重复打开完全幂等，且拒绝更高未来版本。
+/// 验证连续升级至 `v3` 后零数据丢失、迁移可重复打开且拒绝更高未来版本。
 #[tokio::test]
-async fn sqlite_v1_to_v2_migration_preserves_legacy_devices_and_is_idempotent()
+async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let db_path = dir.path().join("nndesk-server.db");
@@ -103,7 +103,7 @@ async fn sqlite_v1_to_v2_migration_preserves_legacy_devices_and_is_idempotent()
         )?;
     }
 
-    // 2) 连续两次打开 SqliteStore 验证 v1 -> v2 自动迁移与重入幂等性。
+    // 2) 连续两次打开 SqliteStore 验证 v1 -> v2 -> v3 自动迁移与重入幂等性。
     let _store_first = SqliteStore::open(&db_path)?;
     drop(_store_first);
     let _store_second = SqliteStore::open(&db_path)?;
@@ -115,7 +115,27 @@ async fn sqlite_v1_to_v2_migration_preserves_legacy_devices_and_is_idempotent()
             conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })?;
-        assert_eq!(max_ver, 2, "迁移后 schema_migrations 最高版本必须升至 2");
+        assert_eq!(max_ver, 3, "迁移后 schema_migrations 最高版本必须升至 3");
+        let columns: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('devices')")?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for column in ["wol_port", "host_endpoint_id", "client_kind"] {
+            assert!(columns.iter().any(|name| name == column));
+            let not_null: i64 = conn.query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('devices') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )?;
+            assert_eq!(not_null, 0, "v3 新增列 {column} 必须允许 NULL");
+        }
+        let has_unbound_hosts: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_unbound_hosts, 1);
     }
 
     // 3) 启动真实 HTTP 服务并使用旧会话 Token 验证存量设备零丢失且默认具有 role = "host"。
@@ -157,6 +177,88 @@ async fn sqlite_v1_to_v2_migration_preserves_legacy_devices_and_is_idempotent()
     );
 
     server.shutdown().await?;
+
+    // 独立构造 v2 生产形态数据库，确认 v2 -> v3 保留原设备数据且重复迁移幂等。
+    let v2_dir = TempDir::new()?;
+    let v2_db = v2_dir.path().join("v2.db");
+    {
+        let conn = Connection::open(&v2_db)?;
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                disabled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE TABLE devices (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                endpoint_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                os TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'host',
+                favorite INTEGER NOT NULL DEFAULT 0,
+                wol_mac TEXT,
+                wol_broadcast TEXT,
+                relay_url TEXT,
+                direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+                last_seen_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, endpoint_id)
+            );
+            INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-11-01T00:00:00Z');
+            INSERT INTO users (id, username, password_hash, created_at)
+                VALUES ('u-v2', 'legacy_v2', 'hash-v2', '2026-11-01T00:00:00Z');
+            INSERT INTO devices (
+                user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
+                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+            ) VALUES (
+                'u-v2', '33333333333333333333333333333333', 'v2 workstation', 'windows',
+                'host', 1, 'AA:BB:CC:DD:EE:03', '192.168.30.255',
+                'https://relay-v2.example', '[\"192.168.30.8:21118\"]',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
+            );",
+        )?;
+    }
+    let v2_store_first = SqliteStore::open(&v2_db)?;
+    drop(v2_store_first);
+    let v2_store_second = SqliteStore::open(&v2_db)?;
+    drop(v2_store_second);
+    {
+        let conn = Connection::open(&v2_db)?;
+        let max_ver: i64 =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(max_ver, 3);
+        let (name, favorite, wol_mac): (String, i64, Option<String>) = conn.query_row(
+            "SELECT name, favorite, wol_mac FROM devices WHERE user_id = 'u-v2'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(name, "v2 workstation");
+        assert_eq!(favorite, 1);
+        assert_eq!(wol_mac.as_deref(), Some("AA:BB:CC:DD:EE:03"));
+        let has_unbound_hosts: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_unbound_hosts, 1);
+    }
 
     // 4) 未来版本保护：若数据库版本高于当前服务端最高版本（如 v99），必须拒绝打开防静默损坏。
     let future_dir = TempDir::new()?;
@@ -236,6 +338,9 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         json!({ "endpoint_id": ep_ios, "name": "伪造主机平板", "os": "ios", "role": "host" }),
         json!({ "endpoint_id": ep_pc, "name": "未知系统", "os": "freebsd" }),
         json!({ "endpoint_id": ep_pc, "name": "未知角色", "os": "windows", "role": "superadmin" }),
+        json!({ "endpoint_id": ep_pc, "name": "Host 不能关联主机", "os": "windows", "host_endpoint_id": ep_android }),
+        json!({ "endpoint_id": ep_android, "name": "自身关联", "os": "android", "role": "controller", "host_endpoint_id": ep_android }),
+        json!({ "endpoint_id": ep_pc, "name": "未知客户端", "os": "windows", "client_kind": "server" }),
     ] {
         let resp = client
             .post(format!("{base}/api/v1/devices/register"))
@@ -265,6 +370,7 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
             "endpoint_id": ep_pc,
             "name": "家里主力 PC",
             "os": "windows",
+            "client_kind": "DeSkToP",
             "direct_addrs": ["192.168.1.50:21118"]
         }))
         .send()
@@ -273,6 +379,7 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .await?;
     assert_eq!(pc_view["role"], "host");
     assert_eq!(pc_view["os"], "windows");
+    assert_eq!(pc_view["client_kind"], "desktop");
 
     let android_view: Value = client
         .post(format!("{base}/api/v1/devices/register"))
@@ -280,7 +387,9 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .json(&json!({
             "endpoint_id": ep_android,
             "name": "Pixel 8",
-            "os": "android"
+            "os": "android",
+            "host_endpoint_id": ep_pc,
+            "client_kind": "MoBiLe"
         }))
         .send()
         .await?
@@ -288,6 +397,8 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .await?;
     assert_eq!(android_view["role"], "controller");
     assert_eq!(android_view["os"], "android");
+    assert_eq!(android_view["client_kind"], "mobile");
+    assert_eq!(android_view["host_endpoint_id"], ep_pc);
 
     let ios_view: Value = client
         .post(format!("{base}/api/v1/devices/register"))
@@ -296,7 +407,8 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
             "endpoint_id": ep_ios,
             "name": "iPad Pro",
             "os": "ios",
-            "role": "controller"
+            "role": "controller",
+            "client_kind": "WEB"
         }))
         .send()
         .await?
@@ -304,6 +416,7 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .await?;
     assert_eq!(ios_view["role"], "controller");
     assert_eq!(ios_view["os"], "ios");
+    assert_eq!(ios_view["client_kind"], "web");
 
     // 3) 验证心跳超时后（1.2s > 1s TTL），手机离线但仍保留在 controller_endpoint_ids 白名单中，保证解锁秒连免 PIN。
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -346,6 +459,16 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .json()
         .await?;
     assert_eq!(full_list["devices"].as_array().map(Vec::len), Some(3));
+    let listed_android = full_list["devices"]
+        .as_array()
+        .and_then(|devices| {
+            devices
+                .iter()
+                .find(|device| device["endpoint_id"] == ep_android)
+        })
+        .ok_or("include_controllers 响应缺少 Android controller")?;
+    assert_eq!(listed_android["host_endpoint_id"], ep_pc);
+    assert_eq!(listed_android["client_kind"], "mobile");
     assert_eq!(
         full_list["controller_endpoint_ids"]
             .as_array()
@@ -400,7 +523,28 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
         .await?;
     assert_eq!(revoke_android.status(), StatusCode::OK);
 
-    // 重复删除已吊销节点应返回 404。
+    // Controller 删除不产生 Host tombstone，同一节点可直接重新注册，无需 rebind。
+    let android_re_register = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_alice_mobile)
+        .json(&json!({
+            "endpoint_id": ep_android,
+            "name": "Pixel 8",
+            "os": "android",
+            "role": "controller"
+        }))
+        .send()
+        .await?;
+    assert_eq!(android_re_register.status(), StatusCode::OK);
+
+    let revoke_android_again = client
+        .delete(format!("{base}/api/v1/devices/{ep_android}"))
+        .bearer_auth(&token_alice_mobile)
+        .send()
+        .await?;
+    assert_eq!(revoke_android_again.status(), StatusCode::OK);
+
+    // 重复删除已解绑节点应返回 404。
     let revoke_again = client
         .delete(format!("{base}/api/v1/devices/{ep_android}"))
         .bearer_auth(&token_alice_mobile)

@@ -364,7 +364,7 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
         .bearer_auth(&token_a)
         .json(&json!({
             "endpoint_id": ep_a,
-            "name": "主力工作站",
+            "name": "PC-Old",
             "os": "windows",
             "favorite": true,
             "wol_mac": "aa-bb-cc-dd-ee-ff",
@@ -378,6 +378,7 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
     let dev_a: Value = reg_dev_resp.json().await?;
     assert_eq!(dev_a["endpoint_id"], ep_a);
     assert_eq!(dev_a["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(dev_a["wol_port"], 9);
     assert_eq!(dev_a["online"], true);
 
     // `/auth/me` 同步反映设备数量为 1。
@@ -433,7 +434,7 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
         .json()
         .await?;
     assert_eq!(list_offline["devices"][0]["online"], false);
-    assert_eq!(list_offline["devices"][0]["name"], "主力工作站");
+    assert_eq!(list_offline["devices"][0]["name"], "PC-Old");
 
     // 发送心跳续期并刷新直连地址，立即恢复 online = true。
     let hb_ok: Value = client
@@ -452,22 +453,99 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
     assert_eq!(hb_ok["relay_url"], "https://relay2.selfhosted.example");
     assert_eq!(hb_ok["direct_addrs"][0], "10.0.0.8:54321");
 
-    // 账号本人 PATCH 改名、取消收藏并显式传 null 清除 wol_mac。
-    let patched: Value = client
+    // PATCH 端口能够精确写入；旧版 register 遗漏用户字段时保留收藏与完整 WoL 配置。
+    let port_patch = client
         .patch(format!("{base}/api/v1/devices/{ep_a}"))
         .bearer_auth(&token_a)
-        .json(&json!({
-            "name": "书房工作站",
-            "favorite": false,
-            "wol_mac": null
-        }))
+        .json(&json!({ "wol_port": 7 }))
+        .send()
+        .await?;
+    assert_eq!(port_patch.status(), StatusCode::OK);
+    let port_view: Value = port_patch.json().await?;
+    assert_eq!(port_view["wol_port"], 7);
+
+    let re_register = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a, "name": "PC-Old", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(re_register.status(), StatusCode::OK);
+    let preserved: Value = re_register.json().await?;
+    assert_eq!(preserved["name"], "PC-Old");
+    assert_eq!(preserved["favorite"], true);
+    assert_eq!(preserved["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(preserved["wol_broadcast"], "192.168.1.255");
+    assert_eq!(preserved["wol_port"], 7);
+
+    // PATCH 改名后，后续 register 上报的旧 hostname 不得覆盖服务端拥有的名称。
+    let rename = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Office-PC" }))
+        .send()
+        .await?;
+    assert_eq!(rename.status(), StatusCode::OK);
+    let old_name_register: Value = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a, "name": "PC-Old", "os": "windows" }))
         .send()
         .await?
         .json()
         .await?;
-    assert_eq!(patched["name"], "书房工作站");
+    assert_eq!(old_name_register["name"], "Office-PC");
+    assert_eq!(old_name_register["favorite"], true);
+    assert_eq!(old_name_register["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(old_name_register["wol_broadcast"], "192.168.1.255");
+    assert_eq!(old_name_register["wol_port"], 7);
+
+    // 仅占位名可被真实名称提升一次；后续不同的客户端 hostname 不能反向覆盖。
+    let ep_promote = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    for (name, expected) in [
+        ("NNDesk-Host", "NNDesk-Host"),
+        ("Real-PC", "Real-PC"),
+        ("Other-Real-PC", "Real-PC"),
+    ] {
+        let promoted: Value = client
+            .post(format!("{base}/api/v1/devices/register"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "endpoint_id": ep_promote, "name": name, "os": "windows" }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(promoted["name"], expected);
+    }
+    let delete_promoted = client
+        .delete(format!("{base}/api/v1/devices/{ep_promote}"))
+        .bearer_auth(&token_a)
+        .send()
+        .await?;
+    assert_eq!(delete_promoted.status(), StatusCode::OK);
+
+    let bad_wol_port = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "wol_port": 0 }))
+        .send()
+        .await?;
+    assert_eq!(bad_wol_port.status(), StatusCode::BAD_REQUEST);
+
+    // 显式清除 MAC 会联动清空未在同一 PATCH 中覆盖的广播地址与端口。
+    let patched: Value = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "favorite": false, "wol_mac": null }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(patched["name"], "Office-PC");
     assert_eq!(patched["favorite"], false);
     assert!(patched["wol_mac"].is_null());
+    assert!(patched["wol_broadcast"].is_null());
+    assert!(patched["wol_port"].is_null());
 
     // 占位名（如旧版默认名或截断哈希短码）严禁通过 PATCH 或重新注册覆盖已有的真实设备名。
     let patch_placeholder: Value = client
@@ -478,7 +556,7 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
         .await?
         .json()
         .await?;
-    assert_eq!(patch_placeholder["name"], "书房工作站");
+    assert_eq!(patch_placeholder["name"], "Office-PC");
 
     let reg_placeholder: Value = client
         .post(format!("{base}/api/v1/devices/register"))
@@ -492,15 +570,77 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
         .await?
         .json()
         .await?;
-    assert_eq!(reg_placeholder["name"], "书房工作站");
+    assert_eq!(reg_placeholder["name"], "Office-PC");
 
-    // 账号本人 DELETE 解绑后列表为空。
+    // 账号本人 DELETE 解绑后，Heartbeat 与未显式 rebind 的 register 必须返回稳定 409。
     let del_ok = client
         .delete(format!("{base}/api/v1/devices/{ep_a}"))
         .bearer_auth(&token_a)
         .send()
         .await?;
     assert_eq!(del_ok.status(), StatusCode::OK);
+
+    let unbound_heartbeat = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a }))
+        .send()
+        .await?;
+    assert_eq!(unbound_heartbeat.status(), StatusCode::CONFLICT);
+    let unbound_heartbeat_body: Value = unbound_heartbeat.json().await?;
+    assert_eq!(unbound_heartbeat_body["error"]["code"], "device_unbound");
+    assert_eq!(
+        unbound_heartbeat_body["error"]["message"],
+        "该主机已从当前账号解绑，请重新绑定后再上线"
+    );
+
+    let unbound_register = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a, "name": "PC-Old", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(unbound_register.status(), StatusCode::CONFLICT);
+    let unbound_register_body: Value = unbound_register.json().await?;
+    assert_eq!(unbound_register_body["error"]["code"], "device_unbound");
+
+    // 同一 endpoint_id 的 tombstone 仅作用于 Account A，不得影响 Account B。
+    let account_b_same_endpoint = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "endpoint_id": ep_a, "name": "Account-B-PC", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(account_b_same_endpoint.status(), StatusCode::OK);
+    let account_b_heartbeat = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "endpoint_id": ep_a }))
+        .send()
+        .await?;
+    assert_eq!(account_b_heartbeat.status(), StatusCode::OK);
+
+    let rebound = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a, "name": "PC-Old", "os": "windows", "rebind": true }))
+        .send()
+        .await?;
+    assert_eq!(rebound.status(), StatusCode::OK);
+    let rebound_heartbeat = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "endpoint_id": ep_a }))
+        .send()
+        .await?;
+    assert_eq!(rebound_heartbeat.status(), StatusCode::OK);
+
+    let delete_rebound = client
+        .delete(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .send()
+        .await?;
+    assert_eq!(delete_rebound.status(), StatusCode::OK);
 
     let list_empty: Value = client
         .get(format!("{base}/api/v1/devices"))

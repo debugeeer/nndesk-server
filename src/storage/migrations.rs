@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -107,7 +107,39 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         .map_err(map_sqlite_err)?;
     }
 
-    // 为定期会话回收补充幂等索引（不提升 schema 版本号以保持 v2 兼容）。
+    if current < 3 {
+        // v2 -> v3：为设备同步补齐可选来源、WoL 端口与主机关联字段，并持久记录已解绑主机。
+        for (column, definition) in [
+            ("wol_port", "INTEGER"),
+            ("host_endpoint_id", "TEXT"),
+            ("client_kind", "TEXT"),
+        ] {
+            if !table_has_column(&tx, "devices", column)? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE devices ADD COLUMN {column} {definition};"
+                ))
+                .map_err(map_sqlite_err)?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS unbound_hosts (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                endpoint_id TEXT NOT NULL,
+                unbound_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, endpoint_id)
+            );",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![3_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    // 为定期会话回收补充幂等索引（不提升 schema 版本号以保持旧版兼容）。
     tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);")
         .map_err(map_sqlite_err)?;
 

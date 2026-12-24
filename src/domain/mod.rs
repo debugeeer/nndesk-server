@@ -210,6 +210,39 @@ impl DeviceRole {
     }
 }
 
+/// 客户端类型，用于服务端保存设备由桌面端、移动端或网页端注册的来源信息。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    Desktop,
+    Mobile,
+    Web,
+}
+
+impl ClientKind {
+    /// 返回用于 SQLite 存储与 JSON 响应的小写标识。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mobile => "mobile",
+            Self::Web => "web",
+        }
+    }
+
+    /// 从请求文本解析客户端类型，忽略首尾空白与大小写。
+    pub fn parse(raw: &str) -> Result<Self, ServerError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Ok(Self::Desktop),
+            "mobile" => Ok(Self::Mobile),
+            "web" => Ok(Self::Web),
+            other => Err(ServerError::invalid_input(
+                "client_kind",
+                format!("不支持的客户端类型 `{other}`，仅支持 desktop / mobile / web"),
+            )),
+        }
+    }
+}
+
 /// 综合操作系统与可选请求角色解析并校验最终 `DeviceRole`。
 ///
 /// 校验不变量：
@@ -291,6 +324,17 @@ pub fn normalize_wol_broadcast(raw: &str) -> Result<String, ServerError> {
     Ok(trimmed.to_owned())
 }
 
+/// 校验 WoL UDP 端口，拒绝 0 保留端口语义，合法范围为 `1..=65535`。
+pub fn normalize_wol_port(port: u16) -> Result<u16, ServerError> {
+    if port == 0 {
+        return Err(ServerError::invalid_input(
+            "wol_port",
+            "WoL 端口必须在 1 到 65535 之间",
+        ));
+    }
+    Ok(port)
+}
+
 /// 校验可选单条中继 URL 格式，允许 `http://` 或 `https://`。
 pub fn normalize_optional_relay_url(raw: Option<&str>) -> Result<Option<String>, ServerError> {
     let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -339,6 +383,9 @@ pub struct DeviceRecord {
     pub favorite: bool,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
+    pub wol_port: Option<u16>,
+    pub host_endpoint_id: Option<String>,
+    pub client_kind: Option<ClientKind>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
     pub last_seen_at: DateTime<Utc>,

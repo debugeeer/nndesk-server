@@ -47,6 +47,10 @@ pub enum ServerError {
     #[error("资源冲突：{0}")]
     Conflict(String),
 
+    /// 主机已被当前账号解绑，需要显式重新绑定后才能重新上线。
+    #[error("{0}")]
+    DeviceUnbound(String),
+
     /// 触发登录防爆破限流退避。
     #[error("请求过于频繁，请在 {retry_after_secs} 秒后重试")]
     TooManyRequests { retry_after_secs: u64 },
@@ -88,6 +92,7 @@ impl ServerError {
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            Self::DeviceUnbound(_) => (StatusCode::CONFLICT, "device_unbound"),
             Self::TooManyRequests { .. } => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             Self::Crypto(_) => (StatusCode::INTERNAL_SERVER_ERROR, "crypto_error"),
             Self::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage_error"),
@@ -106,6 +111,7 @@ impl ServerError {
             | Self::Unauthorized(_)
             | Self::NotFound(_)
             | Self::Conflict(_)
+            | Self::DeviceUnbound(_)
             | Self::TooManyRequests { .. } => self.to_string(),
             Self::Config(_)
             | Self::Crypto(_)
