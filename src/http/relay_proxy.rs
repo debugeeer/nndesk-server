@@ -185,12 +185,13 @@ async fn proxy_upgrade_request(
                         Ok((to_relay, to_client)) => debug!(
                             to_relay,
                             to_client,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            elapsed_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                             "同源 /relay 双向转发结束"
                         ),
                         Err(err) => debug!(
                             error = %err,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                             "同源 /relay 双向隧道关闭"
                         ),
                     }

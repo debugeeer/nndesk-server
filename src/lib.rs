@@ -27,7 +27,7 @@ use tokio::{
     sync::oneshot,
     task::JoinHandle,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::ServerConfig,
@@ -333,11 +333,34 @@ fn gateway_listener(
     // WebSocket 升级后无法再通过 Axum 取得原始 TCP 流。在接收时设置，保留真实对端地址。
     listener.tap_io(|stream| {
         if let Err(error) = stream.set_nodelay(true) {
-            warn!(%error, "无法启用网关 TCP_NODELAY，保留系统默认设置");
+            // 公网暴露端口易遇到扫描或快速 RST，降级为 debug 避免默认 info 级别刷屏。
+            debug!(%error, "无法启用网关 TCP_NODELAY，保留系统默认设置");
         }
     })
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/relay_listener.rs"]
-mod relay_listener_tests;
+mod tests {
+    use std::time::Duration;
+
+    use axum::serve::Listener;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// 网关的入站连接在升级前就应关闭 Nagle，避免短控制帧等待前一个数据段确认。
+    #[tokio::test]
+    async fn gateway_enables_nodelay_on_each_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut gateway = super::gateway_listener(listener);
+        for _ in 0..2 {
+            let (client, (accepted, peer)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(TcpStream::connect(addr), Listener::accept(&mut gateway))
+            })
+            .await
+            .expect("回环连接与接收超时");
+            let client = client.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert!(accepted.nodelay().unwrap(), "网关入站仍在合并小包");
+        }
+    }
+}
