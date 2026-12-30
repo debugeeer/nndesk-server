@@ -11,7 +11,11 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::{Body, to_bytes},
@@ -175,8 +179,20 @@ async fn proxy_upgrade_request(
                 Ok((client_upgraded, server_upgraded)) => {
                     let mut client_io = TokioIo::new(client_upgraded);
                     let mut server_io = TokioIo::new(server_upgraded);
-                    if let Err(err) = copy_bidirectional(&mut client_io, &mut server_io).await {
-                        debug!(error = %err, "同源 /relay 双向隧道关闭");
+                    // 只在结束时汇总本隧道两个方向的字节数，不记录地址、令牌或载荷。
+                    let started = Instant::now();
+                    match copy_bidirectional(&mut client_io, &mut server_io).await {
+                        Ok((to_relay, to_client)) => debug!(
+                            to_relay,
+                            to_client,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "同源 /relay 双向转发结束"
+                        ),
+                        Err(err) => debug!(
+                            error = %err,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "同源 /relay 双向隧道关闭"
+                        ),
                     }
                 }
                 Err(err) => {
@@ -250,7 +266,9 @@ async fn connect_upstream_relay(addr: SocketAddr) -> Result<TcpStream, ServerErr
         .await
         .map_err(|_| ServerError::Relay(format!("连接本机内置中继 `{addr}` 超时")))?
         .map_err(|err| ServerError::Relay(format!("连接本机内置中继 `{addr}` 失败：{err}")))?;
-    let _ = stream.set_nodelay(true);
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "无法启用中继上游 TCP_NODELAY，保留系统默认设置");
+    }
     Ok(stream)
 }
 
